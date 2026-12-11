@@ -23,42 +23,45 @@ const parseColorsFromQuery = (): Record<string, string> => {
 
 const initialColors = ref<Record<string, string>>(parseColorsFromQuery())
 
-const { data, pending, refresh } = await useFetch(`/api/packages/${packagesList.value.join('+')}`, {
+const toArray = <T>(value: T | T[] | null | undefined): T[] => value ? (Array.isArray(value) ? value : [value]) : []
+
+// SSR waits only for the package metadata; download counts load in the browser
+const { data: meta, pending, error: metaError } = await useFetch(() => `/api/meta/${packagesList.value.join('+')}`)
+const { data: downloads, error: downloadsError, refresh: refreshDownloads } = useFetch(() => `/api/downloads/${packagesList.value.join('+')}`, {
+  server: false,
   lazy: true,
-  watch: [packagesList],
-  default: () => null
 })
 
+const isNotFound = computed(() => metaError.value?.statusCode === 404)
+
 const packagesData = computed(() => {
-  if (!data.value) return []
+  const packages = toArray(meta.value)
+  if (packages.length < 2) return packages.map(pkg => ({ ...pkg, color: 'var(--ui-primary)' }))
 
-  if (Array.isArray(data.value)) {
-    if (data.value.length === 1) {
-      return data.value.map((pkg) => ({
-        ...pkg,
-      }))
+  const usedColors = new Set<string>()
+  return packages.map((pkg, index: number) => {
+    let assignedColor = getColorForPackage(index)
+    let colorIndex = index
+    while (usedColors.has(assignedColor) && colorIndex < 100) {
+      colorIndex++
+      assignedColor = getColorForPackage(colorIndex)
     }
+    usedColors.add(assignedColor)
 
-    const usedColors = new Set<string>()
-    return data.value.map((pkg, index: number) => {
-      let assignedColor = getColorForPackage(index)
-      let colorIndex = index
-      while (usedColors.has(assignedColor) && colorIndex < 100) {
-        colorIndex++
-        assignedColor = getColorForPackage(colorIndex)
-      }
-      usedColors.add(assignedColor)
+    return {
+      ...pkg,
+      color: assignedColor
+    }
+  })
+})
 
-      return {
-        ...pkg,
-        color: assignedColor
-      }
-    })
-  }
-
-  return [{
-    ...data.value
-  }]
+const chartPackages = computed(() => {
+  // /api/downloads names packages as typed in the URL (lowercased), /api/meta as npm does
+  const downloadsByName = new Map(toArray(downloads.value).map(pkg => [pkg.name.toLowerCase(), pkg]))
+  return packagesData.value.flatMap((pkg) => {
+    const pkgDownloads = downloadsByName.get(pkg.name.toLowerCase())
+    return pkgDownloads ? [{ ...pkgDownloads, ...pkg }] : []
+  })
 })
 
 const isUpdatingFromUrl = ref(false)
@@ -77,7 +80,6 @@ watch(packagesList, async (newPackages: string[]) => {
 
   if (currentPath !== newPath) {
     await navigateTo(newUrl)
-    await refresh()
   }
 }, { deep: true })
 
@@ -172,12 +174,12 @@ useSeoMeta({
 })
 
 if (import.meta.server) {
-  if (data.value && packagesList.value.length === 1) {
+  if (packagesData.value.length === 1) {
     defineOgImageComponent('Package', {
       pkg: packagesList.value[0] || '',
     })
   }
-  else if (data.value && packagesList.value.length > 1) {
+  else if (packagesData.value.length > 1) {
     const ogDescription = `Compare npm download statistics for ${packagesList.value.join(', ')}. Visualize trends and compare package popularity over time.`
     defineOgImageComponent('Packages', {
       packages: packagesList.value,
@@ -225,9 +227,10 @@ defineShortcuts({
         />
       </UFormField>
     </div>
-    <div v-if="(packagesData.length === 1 || (pending && packagesList.length === 1)) && !isCompareMode">
+    <div v-if="packagesList.length === 1 && !isCompareMode">
       <h1 class="text-2xl font-bold">
-        <span v-if="pending || data" class="flex items-center gap-1.5">
+        <span v-if="isNotFound">Package not found</span>
+        <span v-else class="flex items-center gap-1.5">
           <span class="lowercase">{{ packagesData[0]?.name || packagesList[0] }}</span>
           <a
             v-if="packagesData[0]"
@@ -239,7 +242,6 @@ defineShortcuts({
           </a>
           <USkeleton v-else-if="pending" class="w-16 h-5" />
         </span>
-        <span v-else-if="!pending">Package not found</span>
       </h1>
       <p v-if="packagesData[0]">
         {{ packagesData[0].description }}
@@ -248,6 +250,9 @@ defineShortcuts({
         <USkeleton class="w-full h-4" />
         <USkeleton class="w-5/6 h-4" />
       </div>
+      <p v-else-if="metaError && !isNotFound" class="text-muted">
+        npm is not responding right now. Try again in a moment.
+      </p>
       <a
         v-if="packagesData[0]?.homepage"
         :href="packagesData[0].homepage"
@@ -258,7 +263,7 @@ defineShortcuts({
         {{ packagesData[0].homepage.replace(/^https?:\/\//, '').replace(/\/$/, '') }}
       </a>
       <USkeleton v-else-if="pending" class="w-48 h-4 mt-2" />
-      <div v-if="!pending" class="mt-2">
+      <div v-if="packagesData[0]" class="mt-2">
         <UButton
           size="sm"
           icon="i-heroicons-chart-bar"
@@ -286,15 +291,19 @@ defineShortcuts({
       </div>
     </div>
 
-    <div v-if="pending || data" class="mt-4">
+    <div v-if="packagesData.length > 0 || pending" class="mt-4">
       <ClientOnly>
         <NPMChart
-          v-if="packagesData.length > 0"
-          :packages="packagesData"
+          v-if="chartPackages.length > 0"
+          :packages="chartPackages"
           :initial-colors="initialColors"
           @update:colors="handleColorsUpdate"
         />
-        <USkeleton v-else-if="pending" class="w-full h-[468px]" />
+        <div v-else-if="downloadsError" class="w-full h-[468px] flex flex-col items-center justify-center gap-2 rounded-md border border-default text-muted">
+          <p>Download counts are not available right now.</p>
+          <UButton size="sm" variant="soft" label="Try again" @click="refreshDownloads()" />
+        </div>
+        <USkeleton v-else class="w-full h-[468px]" />
         <template #fallback>
           <USkeleton class="w-full h-[468px]" />
         </template>
