@@ -1,36 +1,36 @@
 import type { H3Event } from 'h3'
 
-type NpmPackageData = {
-  name: string;
-  description: string;
-  'dist-tags': Record<string, string>;
-  versions: Record<string, any>;
-  maintainers: Array<{ name: string, email: string }>;
-  time: Record<string, string>;
-  homepage?: string;
-  keywords?: string[];
-  repository?: { type: string, url: string };
-  author?: { name: string, email?: string, url?: string };
-  license?: string;
-  readme?: string;
-  bugs?: { url: string };
+type NpmManifest = {
+  name: string
+  description?: string
+  version: string
+  homepage?: string
+}
+
+function isNotFound(error: unknown) {
+  return (error as { statusCode?: number })?.statusCode === 404
+}
+
+function upstreamError(message: string) {
+  return createError({ statusCode: 503, message })
 }
 
 // https://hub.nuxt.com/docs/features/cache#server-functions-caching
 export const fetchNpmPackage = defineCachedFunction(async (_event: H3Event, pkg: string) => {
-  try { 
-    const res = await $fetch<NpmPackageData>(`https://registry.npmjs.org/${pkg}`)
-    return {
-      name: res.name,
-      description: res.description,
-      version: res['dist-tags'].latest,
-      homepage: res.homepage
-    }
-  } catch (error) {
-    throw createError({
-      statusCode: 404,
-      message: 'Package not found'
-    })
+  // The `latest` manifest is a few KB, the full packument can weigh several MB
+  const res = await $fetch<NpmManifest>(`https://registry.npmjs.org/${pkg}/latest`, {
+    timeout: 3000,
+    retry: 1,
+  }).catch((error) => {
+    throw isNotFound(error)
+      ? createError({ statusCode: 404, message: 'Package not found' })
+      : upstreamError('The npm registry is not responding')
+  })
+  return {
+    name: res.name,
+    description: res.description,
+    version: res.version,
+    homepage: res.homepage,
   }
 }, {
   group: 'npm',
