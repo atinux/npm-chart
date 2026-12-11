@@ -7,29 +7,37 @@ export function downloadsUntil() {
   return format(endOfWeek(subWeeks(new Date(), 1)), 'yyyy-MM-dd')
 }
 
-export async function fetchDownloadsSummary(event: H3Event, pkg: string) {
-  const downloads = await fetchNpmDownloads(event, pkg, downloadsUntil())
-  const total = Object.values(downloads).reduce((acc, amount) => acc + amount, 0)
-  return { name: pkg, total, downloads }
+export function fetchPackagesMeta(event: H3Event, packages: string[]) {
+  return Promise.all(packages.map(pkg => fetchNpmPackage(event, pkg).catch((error: Error) => error)))
+}
+
+export async function fetchDownloadsSummaries(packages: string[]) {
+  const downloads = await fetchNpmDownloads(packages, downloadsUntil())
+  return packages.map((pkg) => {
+    const days = downloads[pkg]!
+    if (days instanceof Error) return days
+    const total = Object.values(days).reduce((acc, amount) => acc + amount, 0)
+    return { name: pkg, total, downloads: days }
+  })
 }
 
 /**
- * Runs `fetchOne` for each package of the `a+b+c` route param and returns one object
- * for a single package or an array otherwise. Packages that fail are left out; when all
- * of them fail, the error is 404 only if every package was not found.
+ * Runs `fetchAll` on the packages of the `a+b+c` route param, which answers with a result
+ * or an error per package, and returns one object for a single package or an array otherwise.
+ * Packages that fail are left out; when all of them fail, the error is 404 only if every
+ * package was not found.
  */
-export async function forEachPackage<T>(event: H3Event, fetchOne: (pkg: string) => Promise<T>): Promise<T | T[]> {
+export async function forEachPackage<T>(event: H3Event, fetchAll: (packages: string[]) => Promise<Array<T | Error>>): Promise<T | T[]> {
   const { pkg } = await getValidatedRouterParams(event, z.object({
     pkg: z.string().toLowerCase(),
   }).parse)
   const packages = pkg.split('+').map(p => p.trim()).filter(Boolean)
 
-  const results = await Promise.allSettled(packages.map(fetchOne))
-  const found = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+  const results = await fetchAll(packages)
+  const found = results.filter((result): result is T => !(result instanceof Error))
 
   if (found.length === 0) {
-    const errors = results.map(result => result.status === 'rejected' ? result.reason : undefined)
-    const upstream = errors.find(error => error?.statusCode !== 404)
+    const upstream = results.find(error => (error as { statusCode?: number }).statusCode !== 404) as Error | undefined
     throw upstream
       ? createError({ statusCode: 503, message: upstream.message || 'npm is not responding' })
       : createError({ statusCode: 404, message: 'No packages found' })
